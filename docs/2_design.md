@@ -60,6 +60,44 @@ flowchart LR
 
 ```
 
+## 2.1. Обґрунтування архітектурної структури системи
+
+### 2.1.1. Глобальний архітектурний стиль (Macro-Architecture)
+
+Для побудови корпоративного месенджера **Pingu** обрано гібридну клієнт-серверну архітектуру з централізованим бекендом у стилі **Modular Monolith** (модульний моноліт) із розподілом на обмежені контексти (Bounded Contexts) відповідно до підходу Domain-Driven Design (DDD) та принципом **Zero-Knowledge Server** на рівні обробки корисного навантаження (Payload).
+
+Вибір модульного моноліту на базі **Kotlin 2.x / Spring Boot 3.4** замість мікросервісної архітектури (відповідно до рішення **ADR-001**) зумовлений такими інженерними чинниками та нефункціональними вимогами (NFR із SRS):
+
+1. **Мінімізація мережевої затримки (Latency Budget $\le 150\text{ ms}$ для доставки повідомлень у межах регіону):** У розподіленій мікросервісній архітектурі синхронні міжсервісні виклики (REST/gRPC) та серіалізація DTO між вузлами додають $15\text{–}40\text{ ms}$ на кожен мережевий стрибок (network hop). У модульному моноліті взаємодія між модулями (`Identity & Access`, `Key Management`, `Messaging Core`, `Notification`) відбувається через локальні виклики методів JVM (in-process method invocation) з накладними витратами на рівні наносекунд.
+2. **Атомарність транзакцій без розподілених координаторів (ACID проти Saga):** Операції реєстрації нового пристрою, завантаження криптографічного набору ключів (`PreKey Bundle` для протоколу X3DH) та оновлення стану активних сесій вимагають суворої узгодженості (Strong Consistency). Локальна транзакція PostgreSQL (`@Transactional`) гарантує цілісність даних без необхідності реалізації компенсаційних транзакцій патерну Saga або транзакційного Outbox для внутрішніх переходів.
+3. **Гібридний транспортний контур (REST API + WebSocket/STOMP + Redis Pub/Sub):**
+   * Управління профілями, автентифікація, керування робочими просторами (Workspaces) та обмін асинхронними криптографічними ключами (`IdentityKey`, `SignedPreKey`, `OneTimePreKeys`) виконуються через stateless-інтерфейс **REST API (HTTPS/TLS 1.3)**.
+   * Доставка зашифрованих повідомлень, індикаторів набору тексту (`typing`) та статусів доставки (`DELIVERED`, `READ`) реалізується через дуплексні постійні з'єднання **WebSocket поверх протоколу STOMP**.
+   * Для горизонтального масштабування екземплярів бекенда (Stateless Nodes за балансувальником навантаження) стан активних WebSocket-сесій та маршрутизація подій між вузлами синхронізуються через брокер **Redis Pub/Sub**, що усуває проблему прив'язки клієнта до конкретного інстансу (Sticky Sessions).
+4. **Криптографічна ізоляція довіри (Client-Side E2EE):** Уся криптографічна логіка формування сесій (X3DH) та симетричного шифрування повідомлень (Double Ratchet на базі бібліотеки `libsignal`) виконується виключно на клієнтських вузлах (Android-застосунок). Сервер виступає як маршрутизатор і тимчасове сховище непрозорих бінарних блоків (`ciphertext`), не маючи доступу до приватних ключів користувачів.
+
+---
+
+### 2.1.2. Архітектурні та проєктні патерни мікрорівня (Micro-Architecture)
+
+Внутрішня структура серверного ядра та мобільного клієнта побудована за принципами **Clean Architecture** (ізоляція доменної моделі від деталей інфраструктури та фреймворків) з використанням набору інженерних патернів мікрорівня:
+
+1. **Layered Isolation та Dependency Inversion Principle (DIP):**
+   * *Проблема:* Жорстка зв'язність (Tight Coupling) бізнес-правил із конкретною СУБД (PostgreSQL), брокером повідомлень (Redis) або зовнішнім провайдером push-сповіщень (Firebase Cloud Messaging).
+   * *Рішення:* Доменний шар (`Domain Layer`) визначає інтерфейси портів, тоді як шар інфраструктури (`Infrastructure Layer`) надає їх реалізації. Усі залежності ін'єктуються через конструктор за допомогою контейнера **Dependency Injection** (Spring IoC на бекенді та **Hilt/Dagger** на Android).
+2. **Repository та Data Mapper (Entity $\leftrightarrow$ DTO Isolation):**
+   * *Проблема:* Витік внутрішньої схеми таблиць БД у мережеві контракти API та ризик вразливостей масового присвоєння (Mass Assignment).
+   * *Рішення:* Доступ до персистентного сховища інкапсульовано у Spring Data JPA репозиторіях, які оперують виключно ORM-сутностями (`@Entity`). На межі контролерів виконується суворе відображення у незмінні об'єкти передачі даних (**Immutable DTO** у Kotlin через `data class`), що розриває прямий зв'язок між зовнішнім контрактом і структурою БД.
+3. **Strategy (Патерн Стратегія для маршрутизації доставки повідомлень):**
+   * *Проблема:* Різні сценарії доставки E2EE-повідомлення залежно від мережевого стану отримувача (активна WebSocket-сесія на одному чи кількох пристроях, фоновий режим пристрою, офлайн-стан).
+   * *Рішення:* Виділено інтерфейс `MessageDeliveryStrategy` із конкретними реалізаціями: `RealtimeStompDeliveryStrategy` (миттєва відправка у персональну чергу `/user/queue/messages` через Redis Pub/Sub), `OfflineQueuePersistenceStrategy` (збереження зашифрованого пакета в таблицю `pending_messages` до моменту відновлення з'єднання) та `PushWakeupNotificationStrategy` (відправка безконтентного сигналу пробудження через FCM без передачі вмісту повідомлення).
+4. **Transactional Outbox / Event Listener (Гарантована доставка подій):**
+   * *Проблема:* Втрата синхронізації між збереженням зашифрованого пакета в PostgreSQL та публікацією події маршрутизації у Redis Pub/Sub у разі короткочасної відмови мережі.
+   * *Рішення:* Використання механізму `@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)` у поєднанні з механізмом підтверджень клієнта (`ACK`) гарантує, що запис із черги офлайн-повідомлень видаляється виключно після криптографічно підтвердженого отримання пакета цільовим пристроєм.
+5. **MVVM + UDF (Unidirectional Data Flow) та Single Source of Truth на клієнті:**
+   * *Проблема:* Стан гонитви (Race Conditions) при паралельному отриманні пакетів із WebSocket, локальному дешифруванні Double Ratchet та оновленні інтерфейсу Jetpack Compose.
+   * *Рішення:* Локальна база даних **Room** виступає єдиним джерелом істини (Single Source of Truth). Вхідні шифротексти послідовно обробляються у потокобезпечній черзі (`Mutex` / однопотоковий `CoroutineDispatcher`) для збереження цілісності ланцюжка ключів Double Ratchet, після чого розшифрований текст записується у Room, а UI реактивно підписується на зміни через `StateFlow`.
+
 ### 2.2. Контейнерна діаграма системи (C4 Level 2 — Container Diagram)
 ```mermaid
 
@@ -297,6 +335,60 @@ flowchart LR
 
 Компонент RBAC & Immutable Audit Service (C4 Component) забезпечує контроль ролей та незмінне журналювання подій безпеки (SRS-FUN-08).
 
+## 2.3. Компонентне моделювання та опис серверного ядра (C4 Model: Level 3)
+
+Серверне ядро системи **Pingu** побудоване на базі модульного моноліту (Kotlin 2.x / Spring Boot 3.4) із суворим розмежуванням відповідальності на три архітектурні шари, що виключає прямий доступ мережевих контролерів до бази даних або зовнішніх брокерів. Потік обробки кожного вхідного запиту проходить через чітко визначений конвеєр компонентів, спроєктований на діаграмі C4 Level 3 (рис. 2.X):
+
+### 2.3.1. Вхідний шар та периметр маршрутизації (Inbound Layer)
+1. **`SecurityFilterChain` та `JwtAuthenticationFilter`:** Перехоплюють кожен вхідний HTTPS-запит до потрапляння в диспетчер сервлетів. Виконують перевірку заголовка `Authorization: Bearer <JWT>`, валідацію цифрового підпису токена, перевірку відкликаних сесій у Redis (`JwtBlacklistEntry`) та ініціалізацію типізованого контексту безпеки (`SecurityContextHolder`).
+2. **`StompChannelInterceptor`:** Перехоплює фрейми WebSocket/STOMP (`CONNECT`, `SUBSCRIBE`, `SEND`). Під час `CONNECT` виконує первинну автентифікацію сесії, при `SUBSCRIBE` блокує спроби підписки на чужі персональні черги (`/user/{otherUserId}/queue/messages`), а при `SEND` контролює ліміт частоти повідомлень.
+3. **REST-контролери (`AuthController`, `KeyBundleController`, `ConversationController`, `MediaController`) та `ChatStompController`:** Приймають вхідні DTO, запускають декларативну валідацію Bean Validation (`@Valid`), витягують ідентифікатор поточного суб'єкта (`userId`, `deviceId`) виключно із захищеного `SecurityContext` і делегують виконання бізнес-логіки доменному шару.
+4. **`GlobalExceptionHandler` (`@RestControllerAdvice`):** Перехоплює всі типізовані доменні та інфраструктурні винятки, формуючи стандартизовані відповіді у форматі **RFC 9457 (Problem Details for HTTP APIs)** без розкриття внутрішнього стектрейсу JVM (Stack Trace).
+
+### 2.3.2. Доменне ядро та криптографічна валідація (Core Layer)
+1. **`IdentityAccessService`:** Інкапсулює логіку реєстрації облікових записів, перевірки облікових даних, ротації `Refresh Token` (із детекцією повторного використання скомпрометованого токена — Token Replay Detection) та управління життєвим циклом пристроїв у межах `Workspace`.
+2. **`KeyManagementService`:** Відповідає за прийом, перевірку цілісності та атомарну ротацію публічних криптографічних ключів протоколу X3DH (`IdentityKey`, `SignedPreKey`, `OneTimePreKeys`). Компонент перевіряє EdDSA-підпис `SignedPreKey` відносно публічного ключа ідентичності перед записом у БД та контролює поріг вичерпання одноразових ключів (`threshold < 20`).
+3. **`MessagingRoutingService` та реалізації `MessageDeliveryStrategy`:** Координують маршрутизацію зашифрованих пакетів Double Ratchet. Сервіс перевіряє членство відправника в цільовому діалозі, забезпечує ідемпотентність обробки за `clientMessageId` та обирає стратегію доставки (`RealtimeStompDeliveryStrategy` для активних сесій або `OfflineQueuePersistenceStrategy` + `PushWakeupNotificationStrategy` для офлайн-пристроїв).
+4. **`MediaPresignService`:** Валідує права доступу учасника до діалогу, перевіряє квоту та максимальний розмір вкладення ($50\text{ MB}$), генерує ізольовані ключі об'єктів UUIDv4 та формує тимчасові підписані URL для прямого завантаження шифротексту у S3/MinIO.
+
+### 2.3.3. Вихідний шар та персистентність (Outbound Layer)
+1. **Spring Data JPA Repositories (`UserRepository`, `DeviceKeyRepository`, `PendingMessageRepository`, `ConversationRepository`, `AuditLogRepository`):** Ізолюють SQL-взаємодію з PostgreSQL 17. Критичні конкурентні операції (вибірка одноразового ключа OPK) реалізовані через песимістичне блокування на рівні рядків (`SELECT ... FOR UPDATE SKIP LOCKED`).
+2. **`RedisSessionAndRateLimitAdapter`:** Інкапсулює роботу з Redis 7 для зберігання реєстру активних WebSocket-сесій (`ws:session:{deviceId}`), кешу лічильників OPK (`PrekeyCountCache`), бакетів обмеження запитів (`PrekeyRateLimitBucket`) та чорного списку відкликаних JWT (`JwtBlacklistEntry`), а також публікує події міжвузлової доставки у канали **Redis Pub/Sub**.
+3. **`S3ObjectStorageClient` та `FcmPushClient`:** Зовнішні адаптери для генерації AWS Signature v4 Presigned URLs (MinIO / AWS S3) та відправки безконтентних push-сигналів пробудження через Firebase Admin SDK із застосуванням політики таймаутів (`connectTimeout = 2s`, `readTimeout = 3s`).
+
+---
+
+## 2.4. Контур безпеки програмного рішення (Application Security)
+
+Архітектура безпеки системи **Pingu** спроєктована за принципом **Defense-in-Depth** (ешелонований захист) та спрямована на нейтралізацію критичних векторів атак згідно з класифікацією **OWASP Top 10 (2021/2025)** та **OWASP API Security Top 10**:
+
+1. **Криптографічний захист облікових даних та сесій (OWASP A02: Cryptographic Failures, A07: Identification and Authentication Failures):**
+   * Паролі користувачів хешуються із використанням пам'яттєво-стійкого алгоритму **Argon2id** (параметри: `memory = 65536 KB` ($64\text{ MB}$), `iterations = 3`, `parallelism = 1`, криптографічно стійка випадкова сіль довжиною $16\text{ байт}$).
+   * Сесійна автентифікація побудована на короткоживучих **JWT (`Access Token`, TTL $15\text{ хвилин}$)**, підписаних асиметричним алгоритмом **RS256 (RSA-2048)** (або EdDSA), у поєднанні з довгоживучим **`Refresh Token` (TTL $7\text{ діб}$)** із прив'язкою до `deviceId`. При кожному оновленні виконується **Single-Use Refresh Token Rotation**: спроба повторного використання вже ротованого `Refresh Token` розглядається як компрометація і призводить до миттєвого анулювання всього сімейства токенів пристрою та додавання `jti` активного `Access Token` у `JwtBlacklistEntry` в Redis.
+   * На Android-клієнті токени сесії та ключ шифрування локальної БД Room (`SQLCipher` / AES-256) захищені апаратним модулем **Android Keystore System** (`StrongBox` / TEE) з вимогою біометричної або PIN-автентифікації пристрою.
+
+2. **Контроль доступу на рівні об'єктів та функцій (OWASP API1: BOLA/IDOR та API5: Broken Function Level Authorization):**
+   * Усі ендпоінти закриті за замовчуванням (`anyRequest().authenticated()` у конфігурації Spring Security), окрім публічних маршрутів `/api/v1/auth/login` та `/actuator/health`.
+   * Використано метод-рівневий контроль прав **RBAC** (`@PreAuthorize("hasRole('WORKSPACE_ADMIN')")`) для адміністративних операцій управління учасниками робочого простору.
+   * Для запобігання вразливостям **BOLA (Broken Object Level Authorization)** сервісний шар застосовує обов'язкову перевірку власності ресурсу: запити на отримання діалогів, відправку повідомлень або генерацію Presigned URL перевіряють наявність активного запису `(conversationId, securityContext.userId)` у таблиці `conversation_participants` до виконання будь-якої мутації.
+
+3. **Валідація вхідних даних, захист від ін'єкцій та Mass Assignment (OWASP A03: Injection, API3: Broken Object Property Level Authorization):**
+   * Усі вхідні REST- та STOMP-структури приймаються виключно у незмінні Kotlin `data class` DTO (окремі моделі для запитів `RequestDto` та відповідей `ResponseDto`). Сервіси не приймають JPA `@Entity` напряму з контролерів, що повністю виключає перезапис службових полів (`role`, `workspaceId`, `status`) через атаку **Mass Assignment**.
+   * Поля DTO валідуються анотаціями Jakarta Bean Validation (`@NotBlank`, `@Size(max = 65536)`, `@Pattern` для Base64-ключів та UUID).
+   * Доступ до PostgreSQL здійснюється виключно через параметризовані запити Spring Data JPA / Hibernate Criteria API (`PreparedStatement`), що унеможливлює **SQL Injection**. Конфігурація парсера Jackson забороняє десеріалізацію поліморфних типів (`activateDefaultTyping` вимкнено), блокуючи атаки десеріалізації.
+
+4. **Захист периметра від Brute-Force, DoS та зловживань API (OWASP API4: Unrestricted Resource Consumption):**
+   * На рівні фільтрів вхідного трафіку впроваджено розподілений **Rate Limiting** на базі алгоритму **Token Bucket** у Redis:
+      * `/api/v1/auth/login`: максимум $5\text{ запитів / хв}$ на IP-адресу та блокування облікового запису на $15\text{ хвилин}$ після $10$ невдалих спроб.
+      * `/api/v1/keys/bundle/{userId}`: максимум $30\text{ запитів / хв}$ на користувача (`PrekeyRateLimitBucket`) для захисту пулу одноразових `OneTimePreKeys` від вичерпання зловмисником (Key Exhaustion DoS).
+      * STOMP `/app/chat.send`: максимум $30\text{ повідомлень / 10 сек}$ на WebSocket-сесію із лімітом розміру фрейму $64\text{ KB}$.
+   * Заголовки HTTP-безпеки налаштовано через `SecurityFilterChain`: `Strict-Transport-Security` (HSTS, `max-age=31536000; includeSubDomains`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` та сувора політика `Content-Security-Policy` для вебпанелі адміністратора.
+
+5. **Наскрізна криптографічна ізоляція (Zero-Knowledge E2EE) та аудит інцидентів безпеки (OWASP A09: Security Logging and Monitoring Failures):**
+   * Повідомлення шифруються на клієнті за протоколом **Signal Protocol (X3DH + Double Ratchet)** із забезпеченням властивостей **Forward Secrecy** (компрометація поточного ключа не розкриває минулі повідомлення) та **Post-Compromise Security** (відновлення конфіденційності після наступного кроку Діффі-Хеллмана). Сервер зберігає шифротекст лише тимчасово до отримання `ACK` (максимальний TTL у таблиці `pending_messages` — $30\text{ діб}$, після чого спрацьовує фонове очищення).
+   * Усі критичні події безпеки (вхід у систему, невдалі спроби автентифікації, реєстрація/відкликання пристрою, виявлення повторного використання `Refresh Token`, зміна ролей RBAC) записуються у незмінну таблицю `audit_logs` із фіксацією `timestamp (UTC)`, `userId`, `deviceId`, замаскованої IP-адреси та результату операції, при цьому суворо заборонено логування паролів, JWT-токенів та криптографічних ключів.
+   * Усі секрети інфраструктури (приватний ключ підпису JWT, паролі PostgreSQL/Redis, ключі доступу S3/MinIO та облікові дані FCM) передаються виключно через змінні середовища оточення (`.env` виключено з Git через `.gitignore`; у CI/CD інтегровано статичний аналіз вразливостей залежностей **OWASP Dependency-Check** та сканування витоків секретів **Gitleaks**).
+
 ## 2.4. Проєктування та документування моделей даних
 
 Шар збереження даних системи **Pingu** побудовано за гібридною архітектурною моделлю відповідно до принципу **Zero-Knowledge Server** ([`SRS-NFR-SEC-01`](./srs_one.md#srs-nfr-sec-01)):
@@ -494,6 +586,199 @@ class PrekeyCountCache {
 (Media Pre-Sign Service) та адміністрування корпоративних каналів (RBAC & Immutable Audit Service).   
 Повну машинну специфікацію REST API зафіксовано у файлі /docs/api/openapi.yaml для автоматичної генерації
 серверних інтерфейсів Spring Boot (openapi-generator) та клієнтських моделей Retrofit/OkHttp.
+
+## 2.5. Специфікація міжсервісних контрактів (API) та топологія маршрутів
+
+Для формалізації клієнт-серверної взаємодії в системі **Pingu** на основі OpenAPI 3.1 контракту (`docs/api/openapi.yaml`) та специфікації STOMP-каналів розроблено топологічну матрицю маршрутів із прив'язкою до контейнерів і модулів C4 Model, а також визначено мережеві обмеження й наскрізні потоки передачі пакетів (Data Flows).
+
+---
+
+### 2.5.1. Карта інтерфейсних маршрутів системи
+
+| ID маршруту | Протокол / Метод | Топологічний шлях (URI / Destination) | Вхідні параметри та типізований Payload | Призначення та Контейнер-обробник (C4) |
+| :--- | :--- | :--- | :--- | :--- |
+| **API-AUTH-01** | `HTTP POST` | `/api/v1/auth/login` | **Body (`application/json`):** `LoginRequestDto` (`email: String`, `password: String`, `deviceFingerprint: String`) | Автентифікація користувача, перевірка хешу Argon2id та випуск пари JWT (`Access` + `Refresh`). **Обробник:** `Pingu Backend API` (`Identity & Access Module`). |
+| **API-AUTH-02** | `HTTP POST` | `/api/v1/auth/refresh` | **Header:** `X-Device-Id: UUID`<br>**Body:** `RefreshTokenRequestDto` (`refreshToken: String`) | Ротація `Refresh Token` (Single-Use Rotation) та оновлення короткоживучого `Access Token` (TTL 15 хв). **Обробник:** `Pingu Backend API` (`Identity & Access Module`). |
+| **API-KEYS-01** | `HTTP POST` | `/api/v1/keys/bundle` | **Header:** `Authorization: Bearer <JWT>`<br>**Body:** `PreKeyBundleUploadDto` (`deviceId: UUID`, `registrationId: Int`, `identityKeyPublic: Base64`, `signedPreKey: SignedPreKeyDto`, `oneTimePreKeys: List<PreKeyDto>[1..100]`) | Реєстрація криптографічного профілю пристрою (X3DH) та завантаження пулу одноразових ключів. **Обробник:** `Pingu Backend API` (`Key Management Module`). |
+| **API-KEYS-02** | `HTTP GET` | `/api/v1/keys/bundle/{userId}` | **Header:** `Authorization: Bearer <JWT>`<br>**Path:** `userId: UUID`<br>**Query:** `deviceId?: UUID` | Отримання `PreKey Bundle` цільового користувача з атомарним вилученням одного `OneTimePreKey` (`FOR UPDATE SKIP LOCKED`). **Обробник:** `Pingu Backend API` (`Key Management Module`). |
+| **API-KEYS-03** | `HTTP GET` | `/api/v1/keys/count` | **Header:** `Authorization: Bearer <JWT>`<br>**Header:** `X-Device-Id: UUID` | Перевірка залишку невикористаних `OneTimePreKeys` для тригера поповнення пулу при `< 20`. **Обробник:** `Pingu Backend API` (`Key Management Module`). |
+| **API-CHAT-01** | `HTTP GET` | `/api/v1/conversations` | **Header:** `Authorization: Bearer <JWT>`<br>**Query:** `cursor?: String`, `limit: Int = 20 (max 50)` | Отримання списку діалогів поточного користувача з курсорною пагінацією (Cursor-based Pagination). **Обробник:** `Pingu Backend API` (`Messaging Core Module`). |
+| **API-CHAT-02** | `HTTP POST` | `/api/v1/conversations` | **Header:** `Authorization: Bearer <JWT>`<br>**Body:** `CreateConversationDto` (`workspaceId: UUID`, `type: DIRECT \| GROUP`, `participantIds: Set<UUID>`) | Створення прямого або групового захищеного чату в межах робочого простору (`Workspace`). **Обробник:** `Pingu Backend API` (`Messaging Core Module`). |
+| **API-MSG-01** | `HTTP GET` | `/api/v1/messages/pending` | **Header:** `Authorization: Bearer <JWT>`<br>**Header:** `X-Device-Id: UUID`<br>**Query:** `limit: Int = 50 (max 100)` | Вивантаження офлайн-черги зашифрованих повідомлень при відновленні мережі після офлайну. **Обробник:** `Pingu Backend API` (`Messaging Core Module`). |
+| **API-WS-01** | `STOMP SEND` | `/app/chat.send` | **Session:** Authenticated `Principal`<br>**Payload:** `EncryptedMessageRequestDto` (`clientMessageId: UUIDv7`, `conversationId: UUID`, `recipientDeviceId: UUID`, `ratchetHeader: Base64`, `ciphertextBase64: Base64`) | Прийом зашифрованого пакета Double Ratchet, дедуплікація в Redis та маршрутизація отримувачу. **Обробник:** `Pingu Backend API` (`STOMP Broker & Delivery Engine`). |
+| **API-WS-02** | `STOMP SEND` | `/app/chat.ack` | **Session:** Authenticated `Principal`<br>**Payload:** `MessageAckDto` (`messageId: UUID`, `status: DELIVERED \| READ`) | Підтвердження доставки/прочитання пакета та перманентне видалення шифротексту з `pending_messages`. **Обробник:** `Pingu Backend API` (`STOMP Broker & Delivery Engine`). |
+| **API-WS-03** | `STOMP SUB` | `/user/queue/messages` | **Session:** Authenticated `Principal` (User-Destination Prefix `/user`) | Персональний потік вхідних E2EE-повідомлень та системних подій для конкретного пристрою. **Обробник:** `Pingu Backend API` + `Redis Pub/Sub`. |
+| **API-MEDIA-01** | `HTTP POST` | `/api/v1/media/presigned-upload` | **Header:** `Authorization: Bearer <JWT>`<br>**Body:** `MediaUploadRequestDto` (`conversationId: UUID`, `contentLengthBytes: Long`, `sha256Checksum: String`) | Генерація тимчасового підписаного URL (Presigned PUT URL, TTL 5 хв) для прямого завантаження зашифрованого блобу у S3/MinIO. **Обробник:** `Pingu Backend API` (`Media Proxy Module`) $\rightarrow$ `S3/MinIO`. |
+
+---
+
+### 2.5.2. Мережеві політики та інфраструктурні обмеження (Network Edge Invariants)
+
+1. **Контроль розміру корисного навантаження (Max Body Size):**
+   * Для звичайних JSON REST-запитів встановлено жорсткий ліміт на рівні reverse-proxy (Nginx) та вбудованого Tomcat: `max-http-form-post-size = 256 KB` (для `/api/v1/keys/bundle` із $100$ ключами) та `64 KB` для решти JSON-ендпоінтів.
+   * Для фреймів WebSocket/STOMP максимальний розмір текстового фрейму обмежено параметром `setMessageSizeLimit(65536)` ($64\text{ KB}$), що запобігає вичерпанню пам'яті JVM (Heap Exhaustion) при відправці великих бінарних потоків через сокет.
+   * Великі файли (до $50\text{ MB}$) не проходять через JVM-пам'ять бекенда: клієнт попередньо шифрує файл локально ключем AES-256-GCM і завантажує зашифрований бінарний об'єкт напряму в **S3 / MinIO** за допомогою Presigned URL (`API-MEDIA-01`).
+2. **Пагінація та захист від неконтрольованої вибірки:**
+   * Усі спискові ендпоінти (`API-CHAT-01`, `API-MSG-01`) використовують **Cursor-based Pagination** замість `OFFSET/LIMIT` для забезпечення стабільної складності індексного сканування $O(\log N)$ у PostgreSQL та запобігання пропуску записів при динамічному надходженні нових повідомлень.
+   * Значення параметра `limit` жорстко обмежене на рівні контролера (`@Max(50)` для діалогів та `@Max(100)` для черги повідомлень).
+3. **Політика CORS (Cross-Origin Resource Sharing) та Rate Limiting:**
+   * Оскільки основним клієнтом є нативний Android-застосунок, а адміністративна панель працює на виділеному домені `https://admin.pingu.internal`, серверна конфігурація `CorsConfigurationSource` блокує `Access-Control-Allow-Origin: *`, дозволяючи запити виключно з білого списку доменів адміністратора (`allowedMethods = ["GET", "POST", "PUT", "DELETE"]`, `allowCredentials = true`).
+   * На рівні API-шлюзу / фільтра Spring (`Bucket4j` + Redis) діє обмеження частоти запитів: $5\text{ req/min}$ на IP для `/api/v1/auth/login`, $60\text{ req/min}$ на користувача для REST API та $30\text{ messages/10s}$ на WebSocket-сесію.
+4. **Захист від BOLA / IDOR (Broken Object Level Authorization):**
+   * Ідентифікатор поточного користувача (`userId`) та ідентифікатор пристрою (`deviceId`) ніколи не приймаються з Query-параметрів URL; вони витягуються виключно з криптографічно перевіреного `SecurityContext` (claims `sub` та `did` у JWT).
+   * Перед виконанням будь-якої операції з `conversationId` або `messageId` виконується перевірка членства (`conversation_participants.user_id = :currentUserId`).
+
+---
+
+### 2.5.3. Наскрізні потоки даних (End-to-End Data Flows)
+
+#### Потік даних №1 (DF-01): Асинхронне встановлення E2EE-сесії (X3DH Key Exchange Flow)
+1. **Крок 1 (Ініціація запиту ключів):** Android-клієнт Аліси (при першому зверненні до Боба) формує HTTPS GET-запит на `/api/v1/keys/bundle/{bobUserId}` із заголовком `Authorization: Bearer <JWT_Alice>` через захищений канал TLS 1.3.
+2. **Крок 2 (Валідація периметра та RBAC):** Reverse-proxy Nginx перевіряє Rate Limit і проксує запит до `Pingu Backend API`. `JwtAuthenticationFilter` перевіряє цифровий підпис токена (RS256), а `KeyManagementService` валідує, що Аліса та Боб належать до спільного робочого простору (`Workspace`), блокуючи спробу несанкціонованого збору публічних ключів сторонніх користувачів.
+3. **Крок 3 (Атомарне вилучення одноразового ключа):** У межах транзакції PostgreSQL сервер виконує вибірку активного `IdentityKey`, `SignedPreKey` та одного невикористаного `OneTimePreKey` Боба із блокуванням рядка `SELECT ... FROM one_time_pre_keys WHERE device_id = :devId AND status = 'AVAILABLE' LIMIT 1 FOR UPDATE SKIP LOCKED`, одразу переводячи його у статус `CONSUMED` (запобігання повторній видачі одного OPK двом різним ініціаторам).
+4. **Крок 4 (Локальна криптографічна збірка на клієнті):** Сервер повертає JSON-відповідь HTTP `200 OK` (`PreKeyBundleResponseDto`). Android-клієнт Аліси локально в `libsignal` перевіряє підпис `SignedPreKey`, обчислює спільний майстер-ключ за протоколом **X3DH** (4 операції Діффі-Хеллмана на кривій Curve25519) та ініціалізує початковий стан кореневого ланцюжка **Double Ratchet** у зашифрованій локальній БД **Room**.
+
+#### Потік даних №2 (DF-02): Завантаження та передача зашифрованого медіафайлу (Encrypted Blob Flow)
+1. **Крок 1 (Локальне шифрування та запит дозволу):** Android-клієнт генерує одноразовий 256-бітний ключ `mediaKey` та вектор ініціалізації `IV`, шифрує вихідний файл у пам'яті/кеші (AES-256-GCM), обчислює геш `sha256Checksum` зашифрованого блобу та надсилає HTTPS POST на `/api/v1/media/presigned-upload` (`conversationId`, `contentLengthBytes`, `sha256Checksum`).
+2. **Крок 2 (Перевірка квоти та генерація Presigned URL):** `MediaProxyModule` перевіряє членство в чаті, валідує ліміт розміру (`contentLengthBytes <= 52428800` байт — $50\text{ MB}$) та формує через AWS SDK підписаний URL (`Presigned PUT URL` із терміном дії $300\text{ секунд}$ і прив'язкою до точного `Content-Length` та `x-amz-checksum-sha256`), повертаючи його клієнту разом із `mediaObjectId`.
+3. **Крок 3 (Пряме завантаження у S3/MinIO):** Клієнт виконує прямий бінарний потік `HTTP PUT` на отриманий Presigned URL у сховище **S3/MinIO**. Бекенд-сервер Pingu не пропускає крізь себе файловий трафік, що повністю виключає навантаження на пул потоків Tomcat.
+4. **Крок 4 (Передача ключа розшифрування всередині E2EE-конверта):** Після отримання HTTP `200 OK` від S3 клієнт Аліси формує JSON-метадані вкладення (`mediaObjectId`, `mediaKey`, `IV`, `sha256Checksum`, `mimeType`), шифрує їх сесійним ключем **Double Ratchet** і надсилає як стандартне зашифроване повідомлення через STOMP-маршрут `/app/chat.send` (`API-WS-01`). Таким чином, навіть адміністратор сховища S3 бачить лише криптографічно випадковий бінарний файл.
+
+## 2.6. Моделювання користувацького досвіду та транзакційних сценаріїв (Use Cases)
+
+Для формалізації меж програмної системи **Pingu** та інженерних контрактів взаємодії між Android-клієнтом і серверним ядром розроблено діаграму прецедентів у CASE-середовищі StarUML (рис. 2.X) та специфіковано два критичні транзакційні сценарії: ініціалізацію криптографічного профілю пристрою (`UC-01`) та гарантовану доставку наскрізно зашифрованого повідомлення (`UC-02`).
+
+---
+
+### Специфікація прецеденту UC-01: Реєстрація пристрою та публікація криптографічного набору ключів (PreKey Bundle)
+
+* **ID та назва прецеденту:** `UC-01`: Реєстрація клієнтського пристрою та завантаження `PreKey Bundle` (протокол X3DH).
+* **Первинний актор (Primary Actor):** `Employee (User)` через нативний Android-клієнт Pingu.
+* **Вторинні актори (Secondary Actors):** Відсутні (криптографічна генерація відбувається локально на пристрої через `libsignal` та Android Keystore).
+* **Короткий опис:** Забезпечує криптографічну ініціалізацію нового пристрою користувача в системі шляхом генерації довгострокової пари ключів ідентичності та публікації публічного набору ключів на сервері для подальшого встановлення E2EE-сесій іншими учасниками без участі сервера у розшифруванні.
+
+#### Preconditions (Передумови)
+1. **Продуктові та користувацькі передумови:**
+   * Обліковий запис користувача створено в системі (`users.status = 'ACTIVE'`), користувач пройшов первинну автентифікацію (отримав дійсний `Access Token` у форматі JWT).
+   * Пристрій раніше не був зареєстрований для цього `user_id` або користувач ініціював перевипуск криптографічного профілю на поточному пристрої.
+   * На Android-клієнті відкрито екран ініціалізації безпеки після входу в обліковий запис.
+2. **Технічні та інфраструктурні передумови:**
+   * Встановлено захищене з'єднання `HTTPS (TLS 1.3)` між мобільним клієнтом і API-шлюзом сервера Pingu.
+   * Основна БД **PostgreSQL** доступна для запису (`read_only = off`), таблиці `user_devices`, `signed_pre_keys` та `one_time_pre_keys` перебувають у консистентному стані.
+   * Локальне апаратне сховище ключів **Android Keystore System** розблоковане та доступне для збереження приватного `IdentityKey`.
+
+#### Main Success Scenario (Happy Path)
+
+| Крок | Дія Актора (Actor Action) | Реакція та відповідь системи (System Response) |
+| :--- | :--- | :--- |
+| **1** | Користувач підтверджує реєстрацію поточного смартфона як довіреного пристрою в корпоративному просторі Pingu. | Android-клієнт через `libsignal` генерує пару `IdentityKeyPair` (Curve25519), `SignedPreKey` із цифровим підписом, `registrationId` та пакет зі $100$ одноразових ключів `OneTimePreKeys` (OPK). Приватні частини зберігаються в локальній БД **Room** із шифруванням ключа через **Android Keystore**. |
+| **2** | Клієнтський застосунок ініціює відправку публічного криптографічного пакета на сервер. | Клієнт надсилає запит `POST /api/v1/keys/bundle` із заголовком `Authorization: Bearer <JWT>` та JSON-тілом (`deviceId`, `registrationId`, `identityKeyPublic`, `signedPreKey`, масив `oneTimePreKeys[100]`). |
+| **3** | — *(Автоматичний крок перевірки доступу, `<<include>> UC-04`)* | `JwtAuthenticationFilter` валідує підпис JWT, термін дії `exp` та витягує `userId`. Сервер перевіряє, чи не перевищено ліміт активних пристроїв (`COUNT(*) < 5` у таблиці `user_devices` для даного `userId`). |
+| **4** | — *(Автоматична криптографічна верифікація на сервері)* | `KeyManagementService` перевіряє формат Base64 та криптографічний підпис `SignedPreKey` відносно переданого `identityKeyPublic` (Curve25519 EdDSA verification), щоб унеможливити публікацію пошкоджених або підроблених ключів. |
+| **5** | — *(Атомарне збереження в БД)* | У межах єдиної ACID-транзакції (`@Transactional`) сервер виконує: 1) `INSERT INTO user_devices`; 2) `INSERT INTO signed_pre_keys`; 3) пакетний `BATCH INSERT INTO one_time_pre_keys` (100 записів зі статусом `AVAILABLE`). |
+| **6** | Користувач бачить індикатор готовності захищеного каналу зв'язку та переходить до списку чатів. | Сервер фіксує транзакцію (`COMMIT`), записує подію `DEVICE_KEY_BUNDLE_REGISTERED` у журнал `audit_logs` і повертає HTTP `201 Created` з об'єктом `DeviceRegistrationResponseDto`. Клієнт позначає пристрій як верифікований у локальному `DataStore`. |
+
+#### Postconditions (Постумови)
+* У таблиці `user_devices` зафіксовано активний запис пристрою (`status = 'ACTIVE'`) із прив'язкою до `user_id`.
+* У таблиці `signed_pre_keys` збережено актуальний підписаний ключ пристрою, а в таблиці `one_time_pre_keys` наявні $100$ невикористаних публічних ключів (`status = 'AVAILABLE'`).
+* Інші учасники системи отримали можливість ініціювати з цим пристроєм протокол обміну ключами **X3DH** навіть у разі, якщо пристрій перебуває офлайн.
+
+#### Alternative Flows (Альтернативні сценарії)
+
+* **ID потоку:** `AF-01A` — *Перереєстрація вже існуючого `deviceId` (ротація ключів пристрою)*
+* **Старт із кроку Happy Path:** Крок №3
+* **Умова-тригер:** Пристрій із переданим `deviceId` вже існує в таблиці `user_devices` для поточного `userId` (наприклад, після перевстановлення застосунку або планової ротації ключів).
+* **Повернення на крок Happy Path:** Крок №4
+
+| Крок | Дія Актора (Actor Action) | Реакція та відповідь системи (System Response) |
+| :--- | :--- | :--- |
+| **3.1** | Користувач повторно входить у систему з того самого пристрою після очищення локальних даних. | `KeyManagementService` виявляє існуючий запис `deviceId` у `user_devices`, переводить старий `SignedPreKey` у статус `REVOKED`, видаляє невикористані старі записи з `one_time_pre_keys` для цього `deviceId` та передає керування на Крок №4 для запису нового криптографічного набору. |
+
+* **ID потоку:** `AF-01B` — *Помилка бізнес-валідації: невалідний криптографічний підпис `SignedPreKey` або перевищення ліміту пристроїв*
+* **Старт із кроку Happy Path:** Крок №4
+* **Умова-тригер:** Перевірка підпису `SignedPreKey` через `identityKeyPublic` повернула `false` або кількість активних пристроїв користувача досягла максимуму (`5`).
+* **Повернення на крок Happy Path:** Завершення сценарію без зміни стану БД (повернення користувача до екрана керування пристроями).
+
+| Крок | Дія Актора (Actor Action) | Реакція та відповідь системи (System Response) |
+| :--- | :--- | :--- |
+| **4.1** | Користувач отримує системне сповіщення про перевищення ліміту пристроїв (або помилку валідації ключів). | Сервер відхиляє запит без відкриття транзакції запису в БД, логує подію безпеки `INVALID_KEY_SIGNATURE` або `DEVICE_LIMIT_EXCEEDED` та повертає HTTP `422 Unprocessable Entity` (код `ERR_INVALID_PREKEY_SIGNATURE`) або HTTP `409 Conflict` (код `ERR_MAX_DEVICES_REACHED`). |
+
+#### Exception Flows (Сценарії технічних збоїв)
+
+* **Exception Flow ID:** `EF-01A`
+* **Назва збою:** Збій транзакції PostgreSQL або втрата з'єднання під час пакетного запису `OneTimePreKeys`.
+* **Умова тригеру:** Під час виконання Кроку №5 виникає виняток `DataAccessException` / `PSQLException` (таймаут пулу з'єднань HikariCP або розрив зв'язку з БД до виконання `COMMIT`).
+
+| Крок | Дії для UI / Користувача | Технічні дії сервера та БД |
+| :--- | :--- | :--- |
+| **1** | Клієнтський застосунок відображає діалог: *«Не вдалося завершити ініціалізацію ключів безпеки через тимчасову недоступність сервера. Повторити спробу?»* без переходу в список чатів. | Менеджер транзакцій Spring автоматично виконує повний **`ROLLBACK`** транзакції PostgreSQL. Жоден частковий запис у `user_devices` чи `signed_pre_keys` не фіксується (усунення «напівзареєстрованих» пристроїв без OPK). Сервер повертає HTTP `503 Service Unavailable` із заголовком `Retry-After: 5`. |
+| **2** | Користувач натискає «Повторити» (або клієнт виконує автоматичний retry із експоненційною затримкою). | Клієнт повторно надсилає той самий згенерований `PreKey Bundle` (ідемпотентний повтор запиту) без повторної генерації ключів у Android Keystore. |
+
+---
+
+### Специфікація прецеденту UC-02: Надіслання наскрізно зашифрованого повідомлення у чат (E2EE Messaging)
+
+* **ID та назва прецеденту:** `UC-02`: Надіслання та гарантована маршрутизація E2EE-повідомлення через WebSocket/STOMP.
+* **Первинний актор (Primary Actor):** `Employee (User)` (Відправник).
+* **Вторинні актори (Secondary Actors):** `Employee (User)` (Отримувач), `Firebase Cloud Messaging (FCM)` (зовнішній шлюз push-сповіщень).
+* **Короткий опис:** Забезпечує шифрування текстового повідомлення на клієнті відправника за алгоритмом Double Ratchet та його надійну доставку на всі активні пристрої отримувача (в реальному часі через STOMP або через персистентну чергу офлайн-повідомлень із push-пробудженням).
+
+#### Preconditions (Передумови)
+1. **Продуктові та користувацькі передумови:**
+   * Відправник і отримувач є активними учасниками одного робочого простору (`Workspace`) та діалогу (`conversation_id`).
+   * Між пристроєм відправника та пристроєм отримувача встановлено активну криптографічну сесію **Double Ratchet** у локальній базі **Room** (або клієнт попередньо отримав `PreKey Bundle` отримувача через `GET /api/v1/keys/bundle/{userId}`).
+   * Відправник відкрив екран чату і ввів непорожнє повідомлення довжиною від $1$ до $4096$ символів.
+2. **Технічні та інфраструктурні передумови:**
+   * Відправник має активне дуплексне з'єднання **WebSocket/STOMP** із сервером, автентифіковане дійсним JWT під час `CONNECT`-фрейму.
+   * Брокер **Redis Pub/Sub** активний та доступний для маршрутизації повідомлень між вузлами бекенда; СУБД **PostgreSQL** доступна для запису в таблицю `pending_messages`.
+
+#### Main Success Scenario (Happy Path)
+
+| Крок | Дія Актора (Actor Action) | Реакція та відповідь системи (System Response) |
+| :--- | :--- | :--- |
+| **1** | Відправник вводить текст повідомлення та ініціює відправку в діалозі. | Android-клієнт генерує унікальний клієнтський ідентифікатор `clientMessageId` (UUIDv7), оновлює ланцюжок відправки **Double Ratchet** у `libsignal`, шифрує корисне навантаження в `ciphertext` (AES-256-CBC + HMAC-SHA256) та зберігає повідомлення в локальну БД **Room** зі статусом `SENDING`. |
+| **2** | Клієнтський застосунок передає зашифрований конверт на сервер. | Клієнт відправляє STOMP-фрейм `SEND` на призначення `/app/chat.send` із JSON-об'єктом `EncryptedMessageRequestDto` (`clientMessageId`, `conversationId`, `recipientDeviceId`, `ratchetHeader`, `ciphertextBase64`). |
+| **3** | — *(Валідація прав доступу та ідемпотентності на сервері, `<<include>> UC-04`)* | `StompChannelInterceptor` перевіряє валідність сесії користувача, наявність членства відправника в `conversationId` та відсутність дубліката `clientMessageId` у Redis-кеші ідемпотентності (`SETNX msg:dedup:{clientMessageId} 1 EX 86400`). |
+| **4** | — *(Вибір стратегії доставки та персистенція)* | `MessagingService` перевіряє наявність активної WebSocket-сесії для `recipientDeviceId` у реєстрі Redis (`HGET user:sessions:{recipientUserId} {recipientDeviceId}`). Сервер зберігає конверт у PostgreSQL (`INSERT INTO pending_messages`) у статусі `QUEUED` та публікує подію у канал **Redis Pub/Sub** `chat.delivery.{nodeId}`. |
+| **5** | — *(Доставка в реальному часі отримувачу)* | Вузловий брокер STOMP (`RealtimeStompDeliveryStrategy`) пересилає фрейм `MESSAGE` у персональну чергу отримувача `/user/queue/messages` та відправляє відправнику фрейм підтвердження прийому сервером `ACK_SERVER` (`status = SENT`). |
+| **6** | Отримувач приймає пакет; відправник бачить зміну статусу повідомлення на «Доставлено» (`✓✓`). | Клієнт отримувача дешифрує `ciphertext` через `libsignal`, зберігає повідомлення у **Room** та надсилає STOMP-фрейм `SEND` на `/app/chat.ack` (`messageId`, `status = DELIVERED`). Сервер виконує `DELETE FROM pending_messages WHERE id = :messageId` у PostgreSQL і транслює статус `DELIVERED` відправнику. |
+
+#### Postconditions (Постумови)
+* Відкритий текст повідомлення жодного разу не передавався мережею та не зберігався на сервері (принцип **Zero-Knowledge** дотримано).
+* Запис тимчасового шифротексту видалено з таблиці `pending_messages` після отримання підтвердження `DELIVERED` від пристрою отримувача.
+* У локальних БД **Room** обох учасників діалогу зафіксовано повідомлення зі статусом `DELIVERED` та актуальним станом ключів Double Ratchet.
+
+#### Alternative Flows (Альтернативні сценарії)
+
+* **ID потоку:** `AF-02A` — *Отримувач перебуває офлайн (відсутня активна WebSocket-сесія, `<<extend>> UC-06`)*
+* **Старт із кроку Happy Path:** Крок №4
+* **Умова-тригер:** Запит до реєстру сесій Redis `HGET user:sessions:{recipientUserId} {recipientDeviceId}` повертає `nil` (пристрій отримувача відключений або перебуває у фоновому режимі).
+* **Повернення на крок Happy Path:** Крок №5 (у частині підтвердження `ACK_SERVER` відправнику).
+
+| Крок | Дія Актора (Actor Action) | Реакція та відповідь системи (System Response) |
+| :--- | :--- | :--- |
+| **4.1** | Відправник бачить статус повідомлення «Відправлено на сервер» (`✓`). | `MessagingService` активує `OfflineQueuePersistenceStrategy` та `PushWakeupNotificationStrategy`: залишає зашифрований пакет у таблиці `pending_messages` зі статусом `PENDING_OFFLINE` (TTL зберігання — 30 діб) та надсилає безконтентний data-payload у **Firebase Cloud Messaging (FCM)** (`{"type": "NEW_ENCRYPTED_MSG", "conversationId": "..."}`) для пробудження Android-клієнта отримувача через `WorkManager`. |
+
+* **ID потоку:** `AF-02B` — *Помилка бізнес-валідації: користувача виключено з робочого простору або перевищено розмір пакета*
+* **Старт із кроку Happy Path:** Крок №3
+* **Умова-тригер:** Відправник не є активним учасником `conversationId` (наприклад, адміністратор щойно видалив його з каналу) або розмір `ciphertextBase64` перевищує ліміт $64\text{ KB}$.
+* **Повернення на крок Happy Path:** Завершення сценарію без збереження повідомлення.
+
+| Крок | Дія Актора (Actor Action) | Реакція та відповідь системи (System Response) |
+| :--- | :--- | :--- |
+| **3.1** | Відправник бачить червоний індикатор помилки відправки біля повідомлення в чаті. | Сервер відхиляє STOMP-фрейм, не виконує запис у `pending_messages` та надсилає у персональну чергу помилок відправника `/user/queue/errors` фрейм `ERROR` із кодом `ERR_FORBIDDEN_CONVERSATION` або `ERR_PAYLOAD_TOO_LARGE`. |
+
+#### Exception Flows (Сценарії технічних збоїв)
+
+* **Exception Flow ID:** `EF-02A`
+* **Назва збою:** Розрив WebSocket-з'єднання відправника або збій публікації в Redis Pub/Sub під час відправки пакета.
+* **Умова тригеру:** Під час виконання Кроків №2–4 обривається TCP/WebSocket з'єднання клієнта до отримання `ACK_SERVER` або кластер Redis повертає `RedisConnectionFailureException`.
+
+| Крок | Дії для UI / Користувача | Технічні дії сервера та БД |
+| :--- | :--- | :--- |
+| **1** | На екрані відправника повідомлення залишається в черзі зі статусом `WAITING_NETWORK` (без дублювання на екрані та без втрати тексту). | Якщо збій стався на сервері під час публікації в Redis після запису в PostgreSQL (`INSERT INTO pending_messages`), фоновий планувальник реконсиляції опитує записи зі статусом `QUEUED` старші за $5\text{ секунд}$ та повторно ініціює доставку. Якщо з'єднання обірвалося на клієнті до отримання `ACK_SERVER`, клієнт зберігає вже зашифрований `ciphertext` (не прокручуючи Double Ratchet вдруге!). |
+| **2** | Після відновлення інтернет-з'єднання клієнт автоматично перепідключається до WebSocket і надсилає той самий пакет. | Сервер перевіряє `clientMessageId` через ключ ідемпотентності в Redis (`msg:dedup:{clientMessageId}`). Якщо пакет уже був прийнятий до обриву мережі, сервер не створює дублікат у `pending_messages`, а повторно повертає клієнту фрейм `ACK_SERVER`. |
+
 
 ## 2.6. Моделювання логіки критичних вузлів системи
 
