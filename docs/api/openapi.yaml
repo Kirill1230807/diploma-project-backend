@@ -1,0 +1,467 @@
+openapi: 3.0.3
+info:
+  title: Pingu Core Backend — Control Plane API
+  version: 1.0.0
+  description: >
+    Специфікація синхронних REST-інтерфейсів корпоративного захищеного месенджера Pingu
+    (Zero-Knowledge E2EE). Охоплює управління криптографічними ключами X3DH (Prekey Bundles),
+    видачу Pre-signed URL для об'єктного сховища MinIO та адміністрування каналів (RBAC).
+  contact:
+    name: Береговий Кирило Олександрович (121 / F2 ІПЗ)
+
+servers:
+  - url: https://api.pingu.corp.local/api/v1
+    description: Production API Gateway (TLS 1.3 + Certificate Pinning)
+  - url: http://localhost:8080/api/v1
+    description: Local Docker Compose Development Environment
+
+security:
+  - BearerAuth: []
+
+tags:
+  - name: Devices & Prekeys
+    description: Реєстрація пристроїв та управління бандлами ключів Signal Protocol (SRS-FUN-02, SRS-FUN-07)
+  - name: Media Storage
+    description: Генерація тимчасових S3 Pre-signed URL для E2EE-вкладень (SRS-FUN-06)
+  - name: Channels & RBAC
+    description: Управління корпоративними каналами та ролями учасників (SRS-FUN-08)
+
+paths:
+  /devices/{deviceId}/prekeys/bundle:
+    post:
+      tags:
+        - Devices & Prekeys
+      summary: Публікація або поповнення пакета одноразових ключів (Prekey Bundle)
+      description: >
+        Завантажує новий Signed Prekey (при ротації кожні 168 годин) та/або пакет
+        до 100 One-Time Prekeys для зареєстрованого пристрою користувача (SRS-FUN-02).
+      operationId: uploadPrekeyBundle
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdPathParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PrekeyBundleUploadRequest'
+      responses:
+        '204':
+          description: Пакет ключів успішно збережено в PostgreSQL 17
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenDeviceOwnershipError'
+        '429':
+          $ref: '#/components/responses/TooManyRequestsError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /users/{userId}/devices/{deviceId}/prekeys/bundle:
+    get:
+      tags:
+        - Devices & Prekeys
+      summary: Отримання X3DH Prekey Bundle цільового пристрою
+      description: >
+        Атомарно вибирає та позначає як спожитий (is_consumed = true) один One-Time Prekey
+        цільового пристрою для встановлення криптографічної сесії. Захищено Rate Limiter (Bucket4j)
+        від атаки вичерпання ключів (Prekey Exhaustion Attack, SRS-NFR-SEC-03).
+      operationId: fetchPrekeyBundle
+      parameters:
+        - $ref: '#/components/parameters/UserIdPathParam'
+        - $ref: '#/components/parameters/DeviceIdPathParam'
+      responses:
+        '200':
+          description: Валідний X3DH Prekey Bundle для ініціації сесії Signal Protocol
+          headers:
+            X-RateLimit-Remaining:
+              schema:
+                type: integer
+              description: Кількість доступних запитів у поточному вікні Bucket4j
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PrekeyBundleResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '429':
+          $ref: '#/components/responses/TooManyRequestsError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /media/presigned-upload:
+    post:
+      tags:
+        - Media Storage
+      summary: Запит тимчасового Pre-signed PUT URL для завантаження E2EE-файлу
+      description: >
+        Генерує обмежений за часом (TTL 300 с) URL для прямого завантаження зашифрованого
+        клієнтом (AES-256) бінарного BLOB-об'єкта в MinIO S3 без навантаження на Core Backend (SRS-FUN-06).
+      operationId: createMediaUploadUrl
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MediaUploadUrlRequest'
+      responses:
+        '201':
+          description: Pre-signed URL успішно згенеровано
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MediaUploadUrlResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '429':
+          $ref: '#/components/responses/TooManyRequestsError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /channels/{channelId}/members/{targetUserId}/role:
+    patch:
+      tags:
+        - Channels & RBAC
+      summary: Зміна ролі учасника корпоративного каналу (RBAC)
+      description: >
+        Оновлює роль учасника (ADMIN, MODERATOR, MEMBER) з перевіркою прав ініціатора
+        та обов'язковим записом події в незмінний журнал аудиту AUDIT_LOGS (SRS-FUN-08).
+      operationId: updateChannelMemberRole
+      parameters:
+        - $ref: '#/components/parameters/ChannelIdPathParam'
+        - $ref: '#/components/parameters/TargetUserIdPathParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateMemberRoleRequest'
+      responses:
+        '200':
+          description: Роль учасника оновлено та зафіксовано в AUDIT_LOGS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChannelMemberResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenRbacError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >
+        OIDC Access Token, виданий Corporate Identity Provider (Keycloak).
+        Перевіряється на відповідність JWKS та відсутність jti у Redis Blacklist.
+
+  parameters:
+    UserIdPathParam:
+      name: userId
+      in: path
+      required: true
+      description: UUID користувача в системі Pingu
+      schema:
+        type: string
+        format: uuid
+    TargetUserIdPathParam:
+      name: targetUserId
+      in: path
+      required: true
+      description: UUID цільового учасника каналу
+      schema:
+        type: string
+        format: uuid
+    DeviceIdPathParam:
+      name: deviceId
+      in: path
+      required: true
+      description: UUID зареєстрованого клієнтського пристрою (UserDevice)
+      schema:
+        type: string
+        format: uuid
+    ChannelIdPathParam:
+      name: channelId
+      in: path
+      required: true
+      description: UUID корпоративного каналу
+      schema:
+        type: string
+        format: uuid
+
+  schemas:
+    SignedPrekeyDto:
+      type: object
+      required:
+        - keyId
+        - publicKeyBase64
+        - signatureBase64
+      properties:
+        keyId:
+          type: integer
+          format: int32
+          minimum: 1
+          example: 42
+        publicKeyBase64:
+          type: string
+          pattern: '^[A-Za-z0-9+/]{43}=$'
+          description: Base64-кодований 33-байтний публічний ключ X25519 (сервер декодує в BYTEA)
+          example: "BR7x9K2mP4vL8nQ1wE5rT7yU9iO0pA3sD6fG8hJ2kL4="
+        signatureBase64:
+          type: string
+          pattern: '^[A-Za-z0-9+/]{86}==$'
+          description: Base64-кодований 64-байтний підпис Ed25519
+          example: "k9L2mN4pQ6rS8tU0vW2xY4zA6bC8dE0fG2hI4jK6lM8nO0pQ2rS4tU6vW8xY0zA2bC4dE6fG8hI0jK2lM4nO6pQ=="
+
+    OneTimePrekeyDto:
+      type: object
+      required:
+        - keyId
+        - publicKeyBase64
+      properties:
+        keyId:
+          type: integer
+          format: int32
+          minimum: 1
+          example: 1005
+        publicKeyBase64:
+          type: string
+          pattern: '^[A-Za-z0-9+/]{43}=$'
+          description: Base64-кодований 33-байтний одноразовий публічний ключ X25519
+          example: "cD3eF5gH7iJ9kL1mN3oP5qR7sT9uV1wX3yZ5aB7cD9e="
+
+    PrekeyBundleUploadRequest:
+      type: object
+      required:
+        - oneTimePrekeys
+      properties:
+        signedPrekey:
+          $ref: '#/components/schemas/SignedPrekeyDto'
+        oneTimePrekeys:
+          type: array
+          minItems: 1
+          maxItems: 100
+          description: Пакет до 100 одноразових публічних ключів (SRS-FUN-02)
+          items:
+            $ref: '#/components/schemas/OneTimePrekeyDto'
+
+    PrekeyBundleResponse:
+      type: object
+      required:
+        - userId
+        - deviceId
+        - signalRegistrationId
+        - identityPublicKeyBase64
+        - signedPrekey
+        - remainingOtpkCount
+      properties:
+        userId:
+          type: string
+          format: uuid
+        deviceId:
+          type: string
+          format: uuid
+        signalRegistrationId:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 16380
+        identityPublicKeyBase64:
+          type: string
+          pattern: '^[A-Za-z0-9+/]{43}=$'
+        signedPrekey:
+          $ref: '#/components/schemas/SignedPrekeyDto'
+        oneTimePrekey:
+          $ref: '#/components/schemas/OneTimePrekeyDto'
+          nullable: true
+          description: Може бути null, якщо пул OTPK вичерпано (fallback на 3-DH)
+        remainingOtpkCount:
+          type: integer
+          format: int32
+          minimum: 0
+          description: Залишок невикористаних OTPK на сервері для тригера поповнення (< 20)
+
+    MediaUploadUrlRequest:
+      type: object
+      required:
+        - fileSizeBytes
+        - sha256Checksum
+      properties:
+        fileSizeBytes:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 104857600
+          description: Розмір зашифрованого BLOB-файлу в байтах (ліміт 100 МБ)
+          example: 4194304
+        sha256Checksum:
+          type: string
+          pattern: '^[a-fA-F0-9]{64}$'
+          description: Контрольна сума зашифрованого пакета для перевірки цілісності S3
+          example: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    MediaUploadUrlResponse:
+      type: object
+      required:
+        - objectKey
+        - uploadUrl
+        - expiresAt
+      properties:
+        objectKey:
+          type: string
+          format: uuid
+          description: Унікальний ідентифікатор об'єкта в бакеті MinIO
+        uploadUrl:
+          type: string
+          format: uri
+          description: Тимчасовий Pre-signed PUT URL до MinIO S3
+        expiresAt:
+          type: string
+          format: date-time
+          description: Час закінчення дії підписаного URL (ISO-8601 UTC)
+
+    UpdateMemberRoleRequest:
+      type: object
+      required:
+        - role
+      properties:
+        role:
+          type: string
+          enum:
+            - ADMIN
+            - MODERATOR
+            - MEMBER
+          description: Нова роль учасника відповідно до матриці RBAC (SRS-FUN-08)
+
+    ChannelMemberResponse:
+      type: object
+      required:
+        - channelId
+        - userId
+        - role
+        - updatedAt
+      properties:
+        channelId:
+          type: string
+          format: uuid
+        userId:
+          type: string
+          format: uuid
+        role:
+          type: string
+          enum:
+            - ADMIN
+            - MODERATOR
+            - MEMBER
+        updatedAt:
+          type: string
+          format: date-time
+
+    ProblemDetailError:
+      type: object
+      description: Стандартизований формат помилок RFC 9457 (Problem Details for HTTP APIs)
+      required:
+        - type
+        - title
+        - status
+        - detail
+        - instance
+        - traceId
+        - timestamp
+      properties:
+        type:
+          type: string
+          format: uri
+          example: "https://pingu.corp.local/errors/validation-failed"
+        title:
+          type: string
+          example: "Constraint Violation"
+        status:
+          type: integer
+          example: 400
+        detail:
+          type: string
+          example: "Field 'oneTimePrekeys' size must be between 1 and 100"
+        instance:
+          type: string
+          example: "/api/v1/devices/550e8400-e29b-41d4-a716-446655440000/prekeys/bundle"
+        traceId:
+          type: string
+          example: "7f9c2b1a8e4d3c0f"
+        timestamp:
+          type: string
+          format: date-time
+        fieldErrors:
+          type: array
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              rejectedValue:
+                type: string
+              message:
+                type: string
+
+  responses:
+    BadRequestError:
+      description: Невалідні вхідні дані або порушення криптографічного формату ключів
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetailError'
+    UnauthorizedError:
+      description: Відсутній, прострочений або відкликаний у Redis Blacklist JWT-токен
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetailError'
+    ForbiddenDeviceOwnershipError:
+      description: Спроба модифікації ключів пристрою, що не належить поточному суб'єкту JWT
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetailError'
+    ForbiddenRbacError:
+      description: Недостатньо прав RBAC для виконання адміністративної операції в каналі
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetailError'
+    NotFoundError:
+      description: Запитуваний користувач, пристрій або канал не знайдено
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetailError'
+    TooManyRequestsError:
+      description: Перевищено ліміт частоти запитів (Bucket4j Rate Limiter / Prekey Exhaustion Protection)
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: Час очікування в секундах до відновлення токенів
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetailError'
+    InternalServerError:
+      description: Внутрішня помилка сервера або недоступність сховища даних
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetailError'
